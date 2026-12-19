@@ -915,7 +915,8 @@
       //         最上段からたどれた場合は、その Authentication Milter の Received の直下（次の Received の
       //         手前）にある、そのホスト名を名乗る A-R をすべて信頼する。
       //   ヘッダ部の末尾（Hetzner）: 受信時のヘッダを末尾に足す Hetzner の配送（detectHetznerDelivery）に限り、
-      //         ヘッダ部の最後の A-R を、その後ろが X-Spam-* と最後の Delivered-To だけである場合に信頼する。
+      //         ヘッダ部の最後の A-R を、その後ろが X-Spam-* と最後の Delivered-To だけで、A-R に書かれた
+      //         接続元 IP が外部からの受信の Received の記録と一致する場合に信頼する。
       // 生ヘッダが取得できない、または getFull と Received の本数が一致しない場合は信頼しない。
       // 戻り値は getFull 側の該当ヘッダ値の配列（境界より上の場合は複数本になりうる）。
 
@@ -1000,10 +1001,11 @@
       //     受信時の検証を経ていないため対象にしない）
       // 最上段は受信側が書くため偽造できず、2 段目は最上段と同じホストが受け取った段に限るため、
       // 送信者が下段に積んだ Received をこの並びに見せかけることはできない。
-      // 戻り値: 受信サーバのホスト名（この並びでなければ ""）
+      // 戻り値: { host: 受信サーバのホスト名（この並びでなければ ""）, remoteIP: 外部からの受信の Received が記録した接続元 IP }
       const detectHetznerDelivery = () => {
         const received = headers["received"] || [];
-        if (received.length < 2) return "";
+        const notFound = { host: "", remoteIP: "" };
+        if (received.length < 2) return notFound;
         const normalize = (h) => (h || "").toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
         const parseHop = (line) => {
           const byMatch = line.match(/\bby\s+([^\s;()]+)/i);
@@ -1018,12 +1020,12 @@
         const delivery = parseHop(received[0]);
         const ingress = parseHop(received[1]);
         const host = delivery.by;
-        if (!/^www\d+\.your-server\.de$/.test(host)) return "";
-        if (delivery.fromHost !== host || delivery.fromIP || !/\bwith\s+LMTP\b/i.test(received[0])) return "";
+        if (!/^www\d+\.your-server\.de$/.test(host)) return notFound;
+        if (delivery.fromHost !== host || delivery.fromIP || !/\bwith\s+LMTP\b/i.test(received[0])) return notFound;
         // SMTPUTF8 のメールでは Exim がプロトコル名の前に "utf8" を付ける（utf8esmtps 等）
         if (ingress.by !== host || !ingress.fromIP || isPrivateIP(ingress.fromIP) ||
-            !/\bwith\s+(?:utf8)?e?smtps?\b/i.test(received[1])) return "";
-        return host;
+            !/\bwith\s+(?:utf8)?e?smtps?\b/i.test(received[1])) return notFound;
+        return { host, remoteIP: ingress.fromIP.toLowerCase() };
       };
 
       const selectGenericAR = (boundary, regularAuth) => {
@@ -1067,17 +1069,28 @@
         // Hetzner は自身のヘッダを送信者のヘッダより後ろに足すため、送信者が書いた偽の A-R の後ろには
         // Hetzner の X-Virus-Scanned や A-R が続き、偽物が「最後の A-R」になることも、その後ろが
         // X-Spam-* と Delivered-To だけになることもない。次のすべてを満たす場合に限って信頼する。
-        //   - ヘッダ部の最後が Delivered-To で、Delivered-To はヘッダ部全体で 1 本だけである
+        //   - ヘッダ部の最後が Delivered-To である（Hetzner が配送時に最後に足す。送信者のヘッダに別の
+        //     Delivered-To が残っていても構わない。Gmail 等から自動転送されたメールには元の配送先の
+        //     Delivered-To が残るが、それは Hetzner の足したヘッダより上にあり、末尾の検証に影響しない）
         //   - 最後の A-R が外部からの受信の Received より下にあり、境界ホスト名を名乗っている
         //   - その A-R と最後の Delivered-To の間にあるのは X-Spam-* だけである
+        //   - その A-R の smtp.remote-ip が、外部からの受信の Received が記録した接続元 IP と一致する
+        //     （Hetzner は両方を同じ接続の記録から書く。Received は受信側が書くため偽造できず、
+        //       別のメールの A-R の使い回しや、どの IP から出るかを送信者が選べない送信基盤
+        //       （大手メールサービスの送信プール等）を経由した偽物はここで外れる）
+        // この位置には、受信時にしか決まらない値（キュー ID 等）との照合が無い。Hetzner が受信時のヘッダを
+        // 何も足さず、送信者が自分の接続元 IP を知っている場合には、送信者が末尾に書いた A-R を区別できない。
+        // 観測した範囲では Hetzner は外部からの受信すべてに A-R を足しており、そこに依拠している。
         // 満たさない場合は下の汎用の規則に進む（この並びでは境界の直下に A-R が無いため、信頼しない結果になる）
-        if (boundary.index === 0 && detectHetznerDelivery() === boundary.host) {
+        const hetzner = boundary.index === 0 ? detectHetznerDelivery() : { host: "", remoteIP: "" };
+        if (hetzner.host && hetzner.host === boundary.host) {
           const last = rawHeaderOrder.length - 1;
           const k = rawHeaderOrder.reduce((found, h, i) => (isAR(h) ? i : found), -1);
+          const remoteIP = k >= 0 ? rawHeaderOrder[k].value.match(/\bsmtp\.remote-ip\s*=\s*([^;\s()]+)/i) : null;
           const isTailAR = k > receivedRaw[1] && isBoundaryAR(rawHeaderOrder[k]) &&
             rawHeaderOrder[last].name === "delivered-to" &&
-            rawHeaderOrder.filter(h => h.name === "delivered-to").length === 1 &&
-            rawHeaderOrder.slice(k + 1, last).every(h => h.name.startsWith("x-spam-"));
+            rawHeaderOrder.slice(k + 1, last).every(h => h.name.startsWith("x-spam-")) &&
+            !!remoteIP && remoteIP[1].toLowerCase().replace(/^\[|\]$/g, "") === hetzner.remoteIP;
           if (isTailAR) {
             const full = toFullValue(rawHeaderOrder[k].value);
             return full ? [full] : [];
