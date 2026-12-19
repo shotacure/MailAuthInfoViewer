@@ -914,6 +914,10 @@
       //         最上段より上に A-R が無く、Fastmail の組織内配送の経路（detectFastmailMilterHop）が
       //         最上段からたどれた場合は、その Authentication Milter の Received の直下（次の Received の
       //         手前）にある、そのホスト名を名乗る A-R をすべて信頼する。
+      //   ヘッダ部の末尾（Hetzner）: 受信時のヘッダを末尾に足す Hetzner の配送（detectHetznerDelivery）に限り、
+      //         ヘッダ部の最後の A-R を、その後ろが X-Spam-* と最後の Delivered-To だけで、A-R に書かれた
+      //         接続元 IP が外部からの受信の Received の記録と一致する場合に、判定を厳しくする向きにだけ使う
+      //         （SPF・DKIM・DMARC のどれにも pass を含まない A-R だけを採用する。pass を含むものは信頼しない）。
       // 生ヘッダが取得できない、または getFull と Received の本数が一致しない場合は信頼しない。
       // 戻り値は getFull 側の該当ヘッダ値の配列（境界より上の場合は複数本になりうる）。
 
@@ -978,6 +982,53 @@
         return notFound;
       };
 
+      // ■ Hetzner（ウェブホスティングの受信サーバ）による配送の特定
+      // Hetzner の受信サーバ www<番号>.your-server.de（Exim）は、authserv-id に自身のホスト名を書くが、
+      // 受信時に付けるヘッダを Received の近くではなくヘッダ部の末尾（送信者が書いたヘッダより下）に足す。
+      //   Received: from www11.your-server.de by www11.your-server.de with LMTP id ...;     ← 最終配送（IP の記録なし）
+      //   Envelope-to: / Delivery-date:
+      //   Received: from mail.example.com ([203.0.113.10]) by www11.your-server.de with esmtps ... (Exim ...) ...;
+      //   （送信者が書いたヘッダ。From / Subject / DKIM-Signature 等）
+      //   X-DKIM-Status: / X-Virus-Scanned:
+      //   Authentication-Results: www11.your-server.de; ...                                ← 受信時の検証結果
+      //   X-Spam-Score:（迷惑メールと判定した場合は X-Spam-Flag: / X-Spam-Report: も）
+      //   Delivered-To:                                                                    ← ヘッダ部の最後
+      // 名前は境界ホスト名と一致するので PROVIDER_INGRESS_RULES（名前が一致しないプロバイダ用）の対象ではなく、
+      // Fastmail の組織内配送と同じく「名前は一致するが位置が汎用の規則に合わない」場合として selectGenericAR で扱う。
+      // ここでは Received の並びだけを確かめ、末尾の A-R の位置の検証は selectGenericAR が生ヘッダ順序で行う。
+      //   - 最上段が、同じホスト自身から LMTP で受け取った最終配送である（from と by が同じ名前で、IP の記録が無い）
+      //   - その次の段が、同じホストによる外部からの SMTP 受信である（公開 IP を記録し、プロトコルが
+      //     smtp / esmtp / esmtps。認証付きの送信受付 esmtpa / esmtpsa は、利用者自身の送信であり
+      //     受信時の検証を経ていないため対象にしない）
+      // 最上段は受信側が書くため偽造できず、2 段目は最上段と同じホストが受け取った段に限るため、
+      // 送信者が下段に積んだ Received をこの並びに見せかけることはできない。
+      // 戻り値: { host: 受信サーバのホスト名（この並びでなければ ""）, remoteIP: 外部からの受信の Received が記録した接続元 IP }
+      const detectHetznerDelivery = () => {
+        const received = headers["received"] || [];
+        const notFound = { host: "", remoteIP: "" };
+        if (received.length < 2) return notFound;
+        const normalize = (h) => (h || "").toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+        const parseHop = (line) => {
+          const byMatch = line.match(/\bby\s+([^\s;()]+)/i);
+          const fromMatch = line.match(/\bfrom\s+(.+?)(?=\s+by\s+|;|$)/i);
+          const fromPart = fromMatch ? fromMatch[1].trim() : "";
+          return {
+            by: byMatch ? normalize(byMatch[1]) : "",
+            fromHost: normalize(fromPart.split(/[\s(]+/)[0]),
+            fromIP: extractIPFromReceived(fromPart, true)
+          };
+        };
+        const delivery = parseHop(received[0]);
+        const ingress = parseHop(received[1]);
+        const host = delivery.by;
+        if (!/^www\d+\.your-server\.de$/.test(host)) return notFound;
+        if (delivery.fromHost !== host || delivery.fromIP || !/\bwith\s+LMTP\b/i.test(received[0])) return notFound;
+        // SMTPUTF8 のメールでは Exim がプロトコル名の前に "utf8" を付ける（utf8esmtps 等）
+        if (ingress.by !== host || !ingress.fromIP || isPrivateIP(ingress.fromIP) ||
+            !/\bwith\s+(?:utf8)?e?smtps?\b/i.test(received[1])) return notFound;
+        return { host, remoteIP: ingress.fromIP.toLowerCase() };
+      };
+
       const selectGenericAR = (boundary, regularAuth) => {
         if (!Array.isArray(rawHeaderOrder) || regularAuth.length === 0) return [];
         const squash = (s) => (s || "").replace(/\s+/g, " ").trim();
@@ -1014,6 +1065,46 @@
         // 取れていないため全体を信頼しない（安全側）
         const above = rawHeaderOrder.filter((h, i) => i < boundaryRaw && isBoundaryAR(h)).map(h => toFullValue(h.value));
         if (above.length > 0) return above.every(Boolean) ? above : [];
+
+        // Hetzner の配送（detectHetznerDelivery）: ヘッダ部の末尾にある A-R を、判定を厳しくする向きにだけ使う。
+        // Hetzner は自身のヘッダを送信者のヘッダより後ろに足すため、送信者が書いた偽の A-R の後ろには
+        // Hetzner の X-Virus-Scanned や A-R が続き、偽物が「最後の A-R」になることも、その後ろが
+        // X-Spam-* と Delivered-To だけになることもない。次のすべてを満たすものを Hetzner の A-R の候補とする。
+        //   - ヘッダ部の最後が Delivered-To である（Hetzner が配送時に最後に足す。送信者のヘッダに別の
+        //     Delivered-To が残っていても構わない。Gmail 等から自動転送されたメールには元の配送先の
+        //     Delivered-To が残るが、それは Hetzner の足したヘッダより上にあり、末尾の検証に影響しない）
+        //   - 最後の A-R が外部からの受信の Received より下にあり、境界ホスト名を名乗っている
+        //   - その A-R と最後の Delivered-To の間にあるのは X-Spam-* だけである
+        //   - その A-R の smtp.remote-ip が、外部からの受信の Received が記録した接続元 IP と一致する
+        //     （Hetzner は両方を同じ接続の記録から書く。Received は受信側が書くため偽造できず、
+        //       別のメールの A-R の使い回しや、どの IP から出るかを送信者が選べない送信基盤
+        //       （大手メールサービスの送信プール等）を経由した偽物はここで外れる）
+        // この位置には、受信時にしか決まらない値（キュー ID 等）との照合が無い。Hetzner が受信時のヘッダを
+        // 何も足さず、送信者が自分の接続元 IP を知っている場合には、送信者が末尾に書いた A-R を区別できない。
+        // 「受信サーバは必ず自身の A-R を足す」という前提だけでは信頼しないのが汎用の規則の考え方であり
+        // （境界の直下の A-R に ARC-AR の証跡を求めるのと同じ）、この位置の pass を認証成功の根拠にはしない。
+        // そこで候補の A-R は、SPF・DKIM・DMARC のどの結果にも pass を含まない場合に限って採用する。
+        // 偽物を書く者が fail や none を名乗っても得るものは無いため、採用しても判定が緩むことはなく、
+        // Hetzner が記録した fail（なりすましの検出）を捨てずに判定へ反映できる。
+        // pass を 1 つでも含む A-R は信頼せず、従来どおり「報告・未検証」として表示するにとどめる
+        // （転送で SPF だけ fail し DKIM・DMARC が pass したメールを、fail だけ拾って赤にしないためでもある）。
+        // 満たさない場合は下の汎用の規則に進む（この並びでは境界の直下に A-R が無いため、信頼しない結果になる）
+        const hetzner = boundary.index === 0 ? detectHetznerDelivery() : { host: "", remoteIP: "" };
+        if (hetzner.host && hetzner.host === boundary.host) {
+          const last = rawHeaderOrder.length - 1;
+          const k = rawHeaderOrder.reduce((found, h, i) => (isAR(h) ? i : found), -1);
+          const remoteIP = k >= 0 ? rawHeaderOrder[k].value.match(/\bsmtp\.remote-ip\s*=\s*([^;\s()]+)/i) : null;
+          const isTailAR = k > receivedRaw[1] && isBoundaryAR(rawHeaderOrder[k]) &&
+            rawHeaderOrder[last].name === "delivered-to" &&
+            rawHeaderOrder.slice(k + 1, last).every(h => h.name.startsWith("x-spam-")) &&
+            !!remoteIP && remoteIP[1].toLowerCase().replace(/^\[|\]$/g, "") === hetzner.remoteIP;
+          if (isTailAR) {
+            const full = toFullValue(rawHeaderOrder[k].value);
+            const claimsPass = !!full && splitOnTopLevelSemicolons(full).slice(1)
+              .some(m => ["spf", "dkim", "dmarc"].some(method => methodResultOf(m, method) === "pass"));
+            return full && !claimsPass ? [full] : [];
+          }
+        }
 
         // 境界の直下: 最初の 1 本だけを、境界より上に同名の ARC-AR がある場合に限って採用する
         const zoneEnd = boundary.index + 1 < receivedRaw.length ? receivedRaw[boundary.index + 1] : rawHeaderOrder.length;
