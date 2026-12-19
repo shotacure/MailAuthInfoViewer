@@ -916,7 +916,8 @@
       //         手前）にある、そのホスト名を名乗る A-R をすべて信頼する。
       //   ヘッダ部の末尾（Hetzner）: 受信時のヘッダを末尾に足す Hetzner の配送（detectHetznerDelivery）に限り、
       //         ヘッダ部の最後の A-R を、その後ろが X-Spam-* と最後の Delivered-To だけで、A-R に書かれた
-      //         接続元 IP が外部からの受信の Received の記録と一致する場合に信頼する。
+      //         接続元 IP が外部からの受信の Received の記録と一致する場合に、判定を厳しくする向きにだけ使う
+      //         （SPF・DKIM・DMARC のどれにも pass を含まない A-R だけを採用する。pass を含むものは信頼しない）。
       // 生ヘッダが取得できない、または getFull と Received の本数が一致しない場合は信頼しない。
       // 戻り値は getFull 側の該当ヘッダ値の配列（境界より上の場合は複数本になりうる）。
 
@@ -1065,10 +1066,10 @@
         const above = rawHeaderOrder.filter((h, i) => i < boundaryRaw && isBoundaryAR(h)).map(h => toFullValue(h.value));
         if (above.length > 0) return above.every(Boolean) ? above : [];
 
-        // Hetzner の配送（detectHetznerDelivery）: ヘッダ部の末尾にある A-R を 1 本だけ採用する。
+        // Hetzner の配送（detectHetznerDelivery）: ヘッダ部の末尾にある A-R を、判定を厳しくする向きにだけ使う。
         // Hetzner は自身のヘッダを送信者のヘッダより後ろに足すため、送信者が書いた偽の A-R の後ろには
         // Hetzner の X-Virus-Scanned や A-R が続き、偽物が「最後の A-R」になることも、その後ろが
-        // X-Spam-* と Delivered-To だけになることもない。次のすべてを満たす場合に限って信頼する。
+        // X-Spam-* と Delivered-To だけになることもない。次のすべてを満たすものを Hetzner の A-R の候補とする。
         //   - ヘッダ部の最後が Delivered-To である（Hetzner が配送時に最後に足す。送信者のヘッダに別の
         //     Delivered-To が残っていても構わない。Gmail 等から自動転送されたメールには元の配送先の
         //     Delivered-To が残るが、それは Hetzner の足したヘッダより上にあり、末尾の検証に影響しない）
@@ -1080,7 +1081,13 @@
         //       （大手メールサービスの送信プール等）を経由した偽物はここで外れる）
         // この位置には、受信時にしか決まらない値（キュー ID 等）との照合が無い。Hetzner が受信時のヘッダを
         // 何も足さず、送信者が自分の接続元 IP を知っている場合には、送信者が末尾に書いた A-R を区別できない。
-        // 観測した範囲では Hetzner は外部からの受信すべてに A-R を足しており、そこに依拠している。
+        // 「受信サーバは必ず自身の A-R を足す」という前提だけでは信頼しないのが汎用の規則の考え方であり
+        // （境界の直下の A-R に ARC-AR の証跡を求めるのと同じ）、この位置の pass を認証成功の根拠にはしない。
+        // そこで候補の A-R は、SPF・DKIM・DMARC のどの結果にも pass を含まない場合に限って採用する。
+        // 偽物を書く者が fail や none を名乗っても得るものは無いため、採用しても判定が緩むことはなく、
+        // Hetzner が記録した fail（なりすましの検出）を捨てずに判定へ反映できる。
+        // pass を 1 つでも含む A-R は信頼せず、従来どおり「報告・未検証」として表示するにとどめる
+        // （転送で SPF だけ fail し DKIM・DMARC が pass したメールを、fail だけ拾って赤にしないためでもある）。
         // 満たさない場合は下の汎用の規則に進む（この並びでは境界の直下に A-R が無いため、信頼しない結果になる）
         const hetzner = boundary.index === 0 ? detectHetznerDelivery() : { host: "", remoteIP: "" };
         if (hetzner.host && hetzner.host === boundary.host) {
@@ -1093,7 +1100,9 @@
             !!remoteIP && remoteIP[1].toLowerCase().replace(/^\[|\]$/g, "") === hetzner.remoteIP;
           if (isTailAR) {
             const full = toFullValue(rawHeaderOrder[k].value);
-            return full ? [full] : [];
+            const claimsPass = !!full && splitOnTopLevelSemicolons(full).slice(1)
+              .some(m => ["spf", "dkim", "dmarc"].some(method => methodResultOf(m, method) === "pass"));
+            return full && !claimsPass ? [full] : [];
           }
         }
 
